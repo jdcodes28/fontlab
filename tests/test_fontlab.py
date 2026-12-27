@@ -4,6 +4,7 @@ stands in for builders/run.py)."""
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import shutil
@@ -750,6 +751,29 @@ class ShimEnvironmentTest(TempHome):
         xdg_conf = xdg / "fontlab/chromium-fonts.conf"
         self.fake_font(xdg_conf, "<fontconfig/>")
         self.assertEqual(run(XDG_CONFIG_HOME=str(xdg)), f"{xdg_conf}|0")
+
+    @unittest.skipUnless(shutil.which("cc") and os.uname().machine == "x86_64", "needs a C compiler on x86-64")
+    def test_prologue_after_a_tail_call_is_found(self) -> None:
+        src, so = self.home / "t.c", self.home / "t.so"
+        src.write_text(f'#include "{self.REPO / "chromium/text-shim.c"}"\n'
+                       "long find(uintptr_t start, uintptr_t pc) {\n"
+                       "  uint8_t *p = find_enclosing_prologue(start, pc);\n"
+                       "  return p ? (long)((uintptr_t)p - start) : -1;\n}\n")
+        subprocess.run(["cc", "-O2", "-shared", "-fPIC", "-o", str(so), str(src), "-ldl"], check=True)
+        find = ctypes.CDLL(str(so)).find
+        find.argtypes, find.restype = [ctypes.c_size_t, ctypes.c_size_t], ctypes.c_long
+
+        def run(before: bytes, start: int = 0) -> int:
+            """A function at offset 32 with `before` in front of it, looked up from inside it."""
+            buf = ctypes.create_string_buffer(128)
+            base = (ctypes.addressof(buf) + 15) & ~15
+            ctypes.memmove(base + 32 - len(before), before + b"\x55\x48\x89\xe5", len(before) + 4)
+            return find(base + start, base + 48)
+
+        self.assertEqual(run(b"\xcc"), 32)                      # padding
+        self.assertEqual(run(b"\xe9\x10\x20\x30\x40"), 32)      # jmp rel32, no padding
+        self.assertEqual(run(b"\xe8\x10\x20\x30\x40"), -1)      # neither
+        self.assertEqual(run(b"\xe9\x10\x20\x30\x40", start=28), -1)   # the jmp opcode is before the segment
 
     @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
     def test_browser_gets_flags_on_its_own_command_line(self) -> None:
