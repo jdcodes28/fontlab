@@ -7,6 +7,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -774,6 +775,27 @@ class ShimEnvironmentTest(TempHome):
         self.assertEqual(run(b"\xe9\x10\x20\x30\x40"), 32)      # jmp rel32, no padding
         self.assertEqual(run(b"\xe8\x10\x20\x30\x40"), -1)      # neither
         self.assertEqual(run(b"\xe9\x10\x20\x30\x40", start=28), -1)   # the jmp opcode is before the segment
+
+    @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
+    def test_cef_folder_counts_only_beside_its_own_app(self) -> None:
+        so = self.home / "fontlab-text-shim.so"
+        subprocess.run(["cc", "-O2", "-shared", "-fPIC", "-o", str(so),
+                        str(self.REPO / "chromium/text-shim.c"), "-ldl"], check=True)
+        d = self.home / "app"
+        (d / "cef").mkdir(parents=True)
+        shutil.copy2(shutil.which("env"), d / "app")
+        for n in ("icudtl.dat", "libcef.so"):
+            (d / "cef" / n).write_text("")
+        out = subprocess.run([str(d / "app")], env=self.env(LD_PRELOAD=str(so)),
+                             capture_output=True, text=True, check=True).stdout
+        self.assertIn(f"FONTCONFIG_FILE={self.conf}", out)
+        self.assertTrue(chromium._chromium_dir(d))
+        with mock.patch.object(chromium, "SHARED_DIRS", frozenset({d})):
+            self.assertFalse(chromium._chromium_dir(d))
+        # The shim's own list has the same folders.
+        src = (self.REPO / "chromium/text-shim.c").read_text()
+        body = src.split("static int shared_dir(")[1].split("};")[0]
+        self.assertEqual(set(re.findall(r'"(/[^"]+)"', body)), {str(p) for p in chromium.SHARED_DIRS})
 
     @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
     def test_browser_gets_flags_on_its_own_command_line(self) -> None:

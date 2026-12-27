@@ -1821,6 +1821,19 @@ static const char *const BROWSER_EXES[] = {
   "vivaldi-bin", "msedge", "opera", "thorium", "helium", 0
 };
 
+// Folders many unrelated programs share. A cef/ folder in one (Arch's cef package installs
+// /usr/lib/cef) says nothing about the programs next to it, such as the desktop portals.
+// Keep in sync with SHARED_DIRS in fontlab/chromium.py.
+static int shared_dir(const char *dir) {
+  static const char *const dirs[] = {
+    "/usr/lib", "/usr/lib64", "/usr/lib32", "/usr/libexec", "/usr/bin",
+    "/usr/local/lib", "/usr/local/lib64", "/usr/local/libexec", "/usr/local/bin", 0
+  };
+  for (int i = 0; dirs[i]; i++)
+    if (!strcmp(dir, dirs[i])) return 1;
+  return 0;
+}
+
 // glibc passes main()'s argc/argv/envp to constructors, preloaded libraries included.
 __attribute__((constructor)) static void shim_init(int argc, char **argv, char **envp) {
   (void)envp;
@@ -1848,7 +1861,7 @@ __attribute__((constructor)) static void shim_init(int argc, char **argv, char *
   int chromium = (file_in_dir(exe, "icudtl.dat") &&
                   (file_in_dir(exe, "resources.pak") || file_in_dir(exe, "v8_context_snapshot.bin") ||
                    file_in_dir(exe, "chrome_100_percent.pak") || file_in_dir(exe, "libcef.so"))) ||
-                 (file_in_dir(exe, "cef/icudtl.dat") && file_in_dir(exe, "cef/libcef.so"));
+                 (!shared_dir(exe) && file_in_dir(exe, "cef/icudtl.dat") && file_in_dir(exe, "cef/libcef.so"));
   if (!chromium) return;
   is_chromium = 1;
   const char *dbg = getenv("FONTLAB_SHIM_DEBUG");
