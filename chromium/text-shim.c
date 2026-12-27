@@ -1394,12 +1394,14 @@ static void hook_get_img(void *a0, void *a1, void *a2, long a3, long a4, long a5
 }
 
 // Walk backwards from pc inside [exec_start, exec_end) to find the enclosing function's
-// `push %rbp; mov %rsp, %rbp` preceded by padding (int3/nop/ret) and aligned to 16 bytes.
+// `push %rbp; mov %rsp, %rbp`, aligned to 16 bytes and preceded by padding (int3/nop/ret) or
+// by a 5-byte `jmp rel32` tail call that ends exactly there (VS Code 1.151's generateImage).
 static uint8_t *find_enclosing_prologue(uintptr_t exec_start, uintptr_t pc) {
   uintptr_t lo = (pc > exec_start + 16384) ? pc - 16384 : exec_start;
   for (uintptr_t a = pc & ~(uintptr_t)15; a > lo; a -= 16) {
     const uint8_t *p = (const uint8_t *)a;
-    if (p[-1] != 0xcc && p[-1] != 0x90 && p[-1] != 0xc3) continue;
+    if (a - exec_start < 5) break;   // p[-5] must stay inside the segment
+    if (p[-1] != 0xcc && p[-1] != 0x90 && p[-1] != 0xc3 && p[-5] != 0xe9) continue;
     if (p[0] == 0x55 && p[1] == 0x48 && p[2] == 0x89 && p[3] == 0xe5)
       return (uint8_t *)a;
     if (p[0] == 0xf3 && p[1] == 0x0f && p[2] == 0x1e && p[3] == 0xfa &&
