@@ -439,6 +439,18 @@ def discover_apps(roots: tuple[Path, ...] | None = None) -> list[tuple[str, Path
     return sorted(found, key=lambda x: (x[0].lower(), str(x[1])))
 
 
+# Folders many unrelated programs share: a cef/ folder in one (Arch's cef package installs
+# /usr/lib/cef) does not make its neighbours CEF apps. Keep in sync with shared_dir() in
+# chromium/text-shim.c.
+SHARED_DIRS = frozenset(map(Path, (
+    "/usr/lib", "/usr/lib64", "/usr/lib32", "/usr/libexec", "/usr/bin",
+    "/usr/local/lib", "/usr/local/lib64", "/usr/local/libexec", "/usr/local/bin")))
+
+
+def _chromium_dir(d: Path) -> bool:
+    return (d / "icudtl.dat").exists() or (d not in SHARED_DIRS and (d / "cef/icudtl.dat").exists())
+
+
 _PROBE_ERRORS = {
     -1: "unreadable or not x86-64 ELF",
     -2: "Skia LCD table not found",
@@ -614,7 +626,7 @@ def _untracked_chromium_procs(tracked_exes: set[str], proc_root: Path) -> list[t
         if name in _HELPER_EXES or name in tracked_exes or name in found:
             continue
         d = exe.parent
-        if not ((d / "icudtl.dat").exists() or (d / "cef/icudtl.dat").exists()):
+        if not _chromium_dir(d):
             continue
         try:
             cmdline = (entry / "cmdline").read_bytes().split(b"\0")
