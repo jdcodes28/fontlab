@@ -414,6 +414,8 @@ def discover_apps(roots: tuple[Path, ...] | None = None) -> list[tuple[str, Path
             targets = [p for p in libs if p.is_file() and not p.is_symlink()]
             if not targets:
                 for f in sorted(filenames):
+                    if f == "chromedriver" or _is_helper_exe(f):
+                        continue
                     p = d / f
                     if p.is_symlink() or not p.is_file():
                         continue
@@ -540,6 +542,117 @@ def _pid_maps_shim(pid_dir: Path) -> tuple[bool, bool]:
 _HELPER_EXES = frozenset({"chrome_crashpad_handler", "nacl_helper", "nacl_helper_bootstrap"})
 
 
+def _is_helper_exe(name: str) -> bool:
+    return name in _HELPER_EXES or name.endswith("_crashpad_handler")
+
+
+_EXCLUDE_HEADER = (
+    "# Chromium/Electron/CEF apps excluded from the fontlab shim.\n"
+    "# One executable name (e.g. 1password) or full path per line.\n"
+)
+
+
+def normalize_exclude_entry(entry: str) -> str:
+    """Validate and trim a chromium-exclude entry (executable basename or absolute path)."""
+    val = entry.strip()
+    if not val or val.startswith("#") or any(c in val for c in ("\n", "\r", "\0")):
+        raise ValueError(f"invalid exclude entry {entry!r}")
+    if "/" in val and not val.startswith("/"):
+        raise ValueError(f"exclude path must be an executable name or absolute path: {entry!r}")
+    return val
+
+
+def load_excluded() -> list[str]:
+    """Read excluded executable names / full paths from ~/.config/fontlab/chromium-exclude."""
+    p = paths.P.chromium_exclude
+    if not p.is_file():
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in p.read_text(errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or line in seen:
+            continue
+        seen.add(line)
+        out.append(line)
+    return out
+
+
+def save_excluded(entries: list[str]) -> bool:
+    """Write ~/.config/fontlab/chromium-exclude, removing it when empty."""
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for e in entries:
+        val = normalize_exclude_entry(e)
+        if val not in seen:
+            seen.add(val)
+            cleaned.append(val)
+    p = paths.P.chromium_exclude
+    if not cleaned:
+        return remove(p)
+    return write_if_changed(p, _EXCLUDE_HEADER + "\n".join(cleaned) + "\n")
+
+
+def add_excluded(entry: str) -> bool:
+    val = normalize_exclude_entry(entry)
+    entries = load_excluded()
+    if val in entries:
+        return False
+    return save_excluded([*entries, val])
+
+
+def remove_excluded(entry: str) -> bool:
+    val = entry.strip()
+    entries = load_excluded()
+    kept = [e for e in entries if e != val]
+    if len(kept) == len(entries):
+        return False
+    return save_excluded(kept)
+
+
+def matching_exclude_entries(name: str, binary: Path | None = None,
+                             excluded: list[str] | None = None) -> list[str]:
+    """Return every entry in `excluded` that matches this app (by basename or full path)."""
+    items = load_excluded() if excluded is None else excluded
+    if not items:
+        return []
+    names = {name}
+    full_paths: set[str] = set()
+    if binary is not None:
+        names.add(binary.name)
+        full_paths.add(str(binary))
+        try:
+            full_paths.add(str(binary.resolve()))
+        except OSError:
+            pass
+        if binary.name.startswith("lib"):
+            full_paths.add(str(binary.parent / name))
+    hits: list[str] = []
+    for entry in items:
+        if "/" in entry:
+            if entry in full_paths:
+                hits.append(entry)
+        elif entry in names:
+            hits.append(entry)
+    return hits
+
+
+def is_excluded(name: str, binary: Path | None = None,
+                excluded: list[str] | None = None) -> bool:
+    return bool(matching_exclude_entries(name, binary, excluded))
+
+
+def toggle_excluded(name: str, binary: Path | None = None) -> bool:
+    """Toggle exclusion for a discovered app. Returns True if now excluded, False if now active."""
+    entries = load_excluded()
+    matches = set(matching_exclude_entries(name, binary, entries))
+    if matches:
+        save_excluded([e for e in entries if e not in matches])
+        return False
+    save_excluded([*entries, normalize_exclude_entry(name)])
+    return True
+
+
 def read_status_files(status_dir: Path | None = None, proc_root: Path = Path("/proc")) -> list[ShimStatus]:
     """Read live ShimStatus telemetry files for currently running processes, pruning dead PIDs."""
     sdir = status_dir if status_dir is not None else default_status_dir()
@@ -561,7 +674,7 @@ def read_status_files(status_dir: Path | None = None, proc_root: Path = Path("/p
             continue
         exe = exe_b.split(b"\0", 1)[0].decode("utf-8", "replace")
         role = role_b.split(b"\0", 1)[0].decode("utf-8", "replace")
-        if exe in _HELPER_EXES:
+        if _is_helper_exe(exe):
             continue
         if pid == 1:
             # Sandboxed zygote running inside a PID namespace (getpid() == 1).
@@ -607,12 +720,12 @@ def read_status_files(status_dir: Path | None = None, proc_root: Path = Path("/p
     return out
 
 
-def _untracked_chromium_procs(tracked_exes: set[str], proc_root: Path) -> list[tuple[str, bool, bool]]:
+def _untracked_chromium_procs(tracked_exes: set[str], proc_root: Path) -> list[tuple[str, Path, bool, bool]]:
     """Find running Chromium/Electron/CEF main processes owned by this user that have no status file."""
     if not proc_root.is_dir():
         return []
     uid = os.getuid()
-    found: dict[str, tuple[bool, bool]] = {}
+    found: dict[str, tuple[Path, bool, bool]] = {}
     for entry in proc_root.iterdir():
         if not entry.name.isdigit():
             continue
@@ -623,7 +736,7 @@ def _untracked_chromium_procs(tracked_exes: set[str], proc_root: Path) -> list[t
         except OSError:
             continue
         name = exe.name
-        if name in _HELPER_EXES or name in tracked_exes or name in found:
+        if _is_helper_exe(name) or name in tracked_exes or name in found:
             continue
         d = exe.parent
         if not _chromium_dir(d):
@@ -634,8 +747,10 @@ def _untracked_chromium_procs(tracked_exes: set[str], proc_root: Path) -> list[t
             continue
         if any(arg.startswith(b"--type=") for arg in cmdline[1:]):
             continue
-        found[name] = _pid_maps_shim(entry)
-    return [(name, has_shim, deleted) for name, (has_shim, deleted) in sorted(found.items(), key=lambda x: x[0].lower())]
+        has_shim, deleted = _pid_maps_shim(entry)
+        found[name] = (exe, has_shim, deleted)
+    return [(name, exe, has_shim, deleted)
+            for name, (exe, has_shim, deleted) in sorted(found.items(), key=lambda x: x[0].lower())]
 
 
 def _format_layout(items: list[ShimStatus]) -> str:
@@ -647,16 +762,28 @@ def _format_layout(items: list[ShimStatus]) -> str:
 
 
 def running_apps(ft_expected: bool = True, ui_expected: bool = False,
-                 status_dir: Path | None = None, proc_root: Path = Path("/proc")) -> list[RunningApp]:
+                 status_dir: Path | None = None, proc_root: Path = Path("/proc"),
+                 excluded: list[str] | None = None) -> list[RunningApp]:
     """Report whether currently running Chromium/Electron/CEF apps are rendering with FreeType or Skia."""
+    excl = load_excluded() if excluded is None else excluded
     statuses = read_status_files(status_dir=status_dir, proc_root=proc_root)
     by_exe: dict[str, list[ShimStatus]] = {}
+    exe_paths: dict[str, Path] = {}
     for s in statuses:
-        by_exe.setdefault(s.exe or f"pid-{s.pid}", []).append(s)
+        key = s.exe or f"pid-{s.pid}"
+        by_exe.setdefault(key, []).append(s)
+        if key not in exe_paths and s.pid > 1:
+            try:
+                exe_paths[key] = Path(os.readlink(proc_root / str(s.pid) / "exe").removesuffix(" (deleted)"))
+            except OSError:
+                pass
 
     results: list[RunningApp] = []
     for exe in sorted(by_exe, key=str.lower):
         items = by_exe[exe]
+        if is_excluded(exe, exe_paths.get(exe), excl):
+            results.append(RunningApp(exe, False, "excluded — shim still active from before exclusion; restart app"))
+            continue
         stale = any(s.stale_shim for s in items)
         any_use_ft = any(s.use_ft for s in items)
         any_ui = any(s.ui_weight > 0 for s in items)
@@ -722,8 +849,10 @@ def running_apps(ft_expected: bool = True, ui_expected: bool = False,
                 f"FreeType active — {counts}{fb_note}{layout}{stale_note}",
             ))
 
-    for name, has_shim, deleted in _untracked_chromium_procs(set(by_exe), proc_root):
-        if has_shim:
+    for name, exe, has_shim, deleted in _untracked_chromium_procs(set(by_exe), proc_root):
+        if is_excluded(name, exe, excl):
+            results.append(RunningApp(name, True, "excluded — shim inactive"))
+        elif has_shim:
             reason = "older shim mapped — restart app for live status" if deleted else "older shim loaded — restart app for live status"
             results.append(RunningApp(name, False, reason))
         else:

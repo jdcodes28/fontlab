@@ -109,8 +109,15 @@ static void copy_field(char *dst, size_t cap, const char *src) {
 
 static ShimStatus *shim_status = NULL;
 
+static int is_helper_exe(const char *base) {
+  if (!base || !*base) return 0;
+  size_t len = strlen(base);
+  if (len >= 17 && !strcmp(base + len - 17, "_crashpad_handler")) return 1;
+  return !strcmp(base, "nacl_helper") || !strcmp(base, "nacl_helper_bootstrap");
+}
+
 static void init_status(const char *exe_base, int argc, char **argv) {
-  if (!exe_base || !strcmp(exe_base, "chrome_crashpad_handler")) return;
+  if (!exe_base || is_helper_exe(exe_base)) return;
   char dir[512];
   const char *override = getenv("FONTLAB_STATUS_DIR");
   if (override && override[0] == '/') {
@@ -1834,49 +1841,7 @@ static int shared_dir(const char *dir) {
   return 0;
 }
 
-// glibc passes main()'s argc/argv/envp to constructors, preloaded libraries included.
-__attribute__((constructor)) static void shim_init(int argc, char **argv, char **envp) {
-  (void)envp;
-  // Resolve all wrapped libc functions up front (single-threaded) so forked children never
-  // call dlsym() between fork() and exec*().
-  real_sendmsg = dlsym(RTLD_NEXT, "sendmsg");
-  real_execve = dlsym(RTLD_NEXT, "execve");
-  real_execv = dlsym(RTLD_NEXT, "execv");
-  real_execvp = dlsym(RTLD_NEXT, "execvp");
-  real_execvpe = dlsym(RTLD_NEXT, "execvpe");
-  real_posix_spawn = dlsym(RTLD_NEXT, "posix_spawn");
-  real_posix_spawnp = dlsym(RTLD_NEXT, "posix_spawnp");
-  real_start = (start_fn)dlsym(RTLD_NEXT, "__libc_start_main");
-
-  char exe[4096];
-  ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
-  if (n <= 0 || (size_t)n >= sizeof exe - 1) return;
-  exe[n] = 0;
-  char *slash = strrchr(exe, '/');
-  if (!slash) return;
-  const char *exe_base = slash + 1;
-  for (int i = 0; BROWSER_EXES[i]; i++)
-    if (!strcmp(exe_base, BROWSER_EXES[i])) is_browser = 1;
-  *slash = 0;
-  int chromium = (file_in_dir(exe, "icudtl.dat") &&
-                  (file_in_dir(exe, "resources.pak") || file_in_dir(exe, "v8_context_snapshot.bin") ||
-                   file_in_dir(exe, "chrome_100_percent.pak") || file_in_dir(exe, "libcef.so"))) ||
-                 (!shared_dir(exe) && file_in_dir(exe, "cef/icudtl.dat") && file_in_dir(exe, "cef/libcef.so"));
-  if (!chromium) return;
-  is_chromium = 1;
-  const char *dbg = getenv("FONTLAB_SHIM_DEBUG");
-  if (dbg && *dbg && *dbg != '0') shim_debug = 1;
-  load_conf();   // now, not after fork: fopen allocates, a forked child must not
-  load_fontconfig();
-  if (is_browser && ui_weight_cfg > 0 && argv) {   // the browser process: no --type=
-    int child = 0;
-    for (int i = 1; i < argc && argv[i]; i++)
-      if (!strncmp(argv[i], "--type=", 7)) child = 1;
-    if (!child) ui_weight = ui_weight_cfg;
-  }
-  init_status(exe_base, argc, argv);
-  if (use_ft || ui_weight > 0) patch_skia();
-  if (use_ft) return;
+static void strip_ld_preload(void) {
   const char *lp = getenv("LD_PRELOAD");
   if (!lp) return;
   char keep[4096] = "", item[1024];
@@ -1893,6 +1858,91 @@ __attribute__((constructor)) static void shim_init(int argc, char **argv, char *
     p += k; if (*p) p++;
   }
   if (*keep) setenv("LD_PRELOAD", keep, 1); else unsetenv("LD_PRELOAD");
+}
+
+// Check ~/.config/fontlab/chromium-exclude (one executable basename or full path per line,
+// # comments and blank lines ignored). Only called for Chromium-family processes.
+static int is_excluded(const char *exe_path, const char *exe_base) {
+  char path[512], line[512];
+  int n = config_path(path, sizeof path, "chromium-exclude");
+  if (n <= 0 || (size_t)n >= sizeof path) return 0;
+  FILE *f = fopen(path, "r");
+  if (!f) return 0;
+  int hit = 0;
+  while (fgets(line, sizeof line, f)) {
+    char *s = line;
+    while (*s == ' ' || *s == '\t') s++;
+    size_t k = strcspn(s, "\r\n");
+    while (k > 0 && (s[k - 1] == ' ' || s[k - 1] == '\t')) k--;
+    s[k] = 0;
+    if (!*s || *s == '#') continue;
+    if (strchr(s, '/') ? !strcmp(s, exe_path) : !strcmp(s, exe_base)) {
+      hit = 1;
+      break;
+    }
+  }
+  fclose(f);
+  return hit;
+}
+
+// glibc passes main()'s argc/argv/envp to constructors, preloaded libraries included.
+__attribute__((constructor)) static void shim_init(int argc, char **argv, char **envp) {
+  (void)envp;
+  // Resolve all wrapped libc functions up front (single-threaded) so forked children never
+  // call dlsym() between fork() and exec*().
+  real_sendmsg = dlsym(RTLD_NEXT, "sendmsg");
+  real_execve = dlsym(RTLD_NEXT, "execve");
+  real_execv = dlsym(RTLD_NEXT, "execv");
+  real_execvp = dlsym(RTLD_NEXT, "execvp");
+  real_execvpe = dlsym(RTLD_NEXT, "execvpe");
+  real_posix_spawn = dlsym(RTLD_NEXT, "posix_spawn");
+  real_posix_spawnp = dlsym(RTLD_NEXT, "posix_spawnp");
+  real_start = (start_fn)dlsym(RTLD_NEXT, "__libc_start_main");
+
+  char exe[4096], dir[4096];
+  ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+  if (n <= 0 || (size_t)n >= sizeof exe - 1) return;
+  exe[n] = 0;
+  char *slash = strrchr(exe, '/');
+  if (!slash) return;
+  const char *exe_base = slash + 1;
+  size_t dir_len = (size_t)(slash - exe);
+  if (dir_len == 0) {
+    dir[0] = '/';
+    dir[1] = 0;
+  } else {
+    memcpy(dir, exe, dir_len);
+    dir[dir_len] = 0;
+  }
+  int chromium = (file_in_dir(dir, "icudtl.dat") &&
+                  (file_in_dir(dir, "resources.pak") || file_in_dir(dir, "v8_context_snapshot.bin") ||
+                   file_in_dir(dir, "chrome_100_percent.pak") || file_in_dir(dir, "libcef.so"))) ||
+                 (!shared_dir(dir) && file_in_dir(dir, "cef/icudtl.dat") && file_in_dir(dir, "cef/libcef.so"));
+  if (!chromium) return;
+  if (is_helper_exe(exe_base) || is_excluded(exe, exe_base)) {
+    const char *dbg = getenv("FONTLAB_SHIM_DEBUG");
+    if (dbg && *dbg && *dbg != '0' && !is_helper_exe(exe_base))
+      fprintf(stderr, "[fontlab-shim] excluded pid=%d exe=%s\n", (int)getpid(), exe);
+    strip_ld_preload();
+    return;
+  }
+  for (int i = 0; BROWSER_EXES[i]; i++)
+    if (!strcmp(exe_base, BROWSER_EXES[i])) is_browser = 1;
+  is_chromium = 1;
+  const char *dbg = getenv("FONTLAB_SHIM_DEBUG");
+  if (dbg && *dbg && *dbg != '0') shim_debug = 1;
+  load_conf();   // now, not after fork: fopen allocates, a forked child must not
+  load_fontconfig();
+  if (is_browser && ui_weight_cfg > 0 && argv) {   // the browser process: no --type=
+    int child = 0;
+    for (int i = 1; i < argc && argv[i]; i++)
+      if (!strncmp(argv[i], "--type=", 7)) child = 1;
+    if (!child) ui_weight = ui_weight_cfg;
+  }
+  init_status(exe_base, argc, argv);
+  if (use_ft || ui_weight > 0) patch_skia();
+  if (use_ft) return;
+  strip_ld_preload();
 }
 
 // ---- browser process: add the flags to its own command line ----

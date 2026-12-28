@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -1060,6 +1061,14 @@ class AuditFixesTest(TempHome):
         self.assertIn("ui_weight=450 could not be built", joined)
         self.assertIn("FreeType autofitter stem darkening only applies at slight hinting", joined)
         self.assertIn("chromium_darkening forces slight hinting", joined)
+        self.assertIn("chromium_darkening stacks with Skia gamma/contrast", joined)
+        # Pairing chromium_darkening with gamma=1.0 contrast=0.0 clears the stacking notice.
+        with mock.patch.object(applymod, "fc_cache"), \
+                mock.patch.object(desktop, "apply_gsettings", return_value=False), \
+                mock.patch.object(desktop, "environment_pending", return_value=False), \
+                mock.patch.object(desktop, "shell_restart_available", return_value=False):
+            clean = applymod.apply(dict(DEFAULTS, chromium_darkening="lucidglyph", gamma="1.0", contrast="0.0"))
+        self.assertNotIn("stacks with Skia gamma/contrast", "\n".join(clean.notices))
 
     @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
     def test_shim_skips_when_text_gamma_passed_and_rejects_malformed_conf(self) -> None:
@@ -1182,6 +1191,176 @@ class BrowserTest(unittest.TestCase):
         self.assertEqual(self.pick({"brave-origin"}, {"chromium": "/opt/bin/chromium"}), "/usr/bin/brave-origin")
         self.assertEqual(self.pick(set(), {"vivaldi-stable": "/opt/bin/vivaldi-stable"}), "/opt/bin/vivaldi-stable")
         self.assertIsNone(self.pick(set(), {}))
+
+
+class ExcludeAppsTest(TempHome):
+    REPO = Path(__file__).resolve().parent.parent
+
+    def test_load_save_toggle_and_match_exclusions(self) -> None:
+        self.assertEqual(chromium.load_excluded(), [])
+        self.assertTrue(chromium.add_excluded("1password"))
+        self.assertFalse(chromium.add_excluded("1password"))
+        self.assertTrue(paths.P.chromium_exclude.exists())
+        self.assertTrue(chromium.is_excluded("1password", Path("/opt/1Password/1password")))
+        self.assertFalse(chromium.is_excluded("brave", Path("/opt/brave-origin-bin/brave")))
+        # Full path matching (and libcef.so sibling exe path matching)
+        self.assertTrue(chromium.add_excluded("/opt/spotify/spotify"))
+        self.assertTrue(chromium.is_excluded("spotify", Path("/opt/spotify/libcef.so")))
+        # Toggling off removes whichever matching entry (basename or path) applies
+        self.assertFalse(chromium.toggle_excluded("spotify", Path("/opt/spotify/libcef.so")))
+        self.assertEqual(chromium.load_excluded(), ["1password"])
+        # Removing the last entry deletes chromium-exclude
+        self.assertTrue(chromium.remove_excluded("1password"))
+        self.assertFalse(paths.P.chromium_exclude.exists())
+        with self.assertRaises(ValueError):
+            chromium.add_excluded("relative/path")
+        with self.assertRaises(ValueError):
+            chromium.add_excluded("#comment")
+
+    def test_cli_exclude_and_doctor_reporting(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+        from fontlab import cli
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(cli.main(["exclude", "add", "1password"]), 0)
+        self.assertIn("excluded: 1password", buf.getvalue())
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(cli.main(["exclude"]), 0)
+        self.assertEqual(buf.getvalue().strip(), "1password")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(cli.main(["status"]), 0)
+        self.assertIn("excluded apps", buf.getvalue())
+        self.assertIn("1password", buf.getvalue())
+
+        # Running excluded app without status file is reported ok as excluded (even if main maps shim)
+        sdir = self.home / "status"
+        proc = self.home / "proc"
+        pdir = proc / "400"
+        pdir.mkdir(parents=True)
+        onep = self.home / "opt/1Password/1password"
+        onep.parent.mkdir(parents=True)
+        onep.write_text("")
+        (onep.parent / "icudtl.dat").write_text("")
+        (pdir / "exe").symlink_to(onep)
+        (pdir / "maps").write_text("/home/u/.local/share/fontlab/runtime/fontlab-text-shim.so\n")
+        (pdir / "cmdline").write_bytes(b"/opt/1Password/1password\0")
+
+        live = {r.name: r for r in chromium.running_apps(ft_expected=True, ui_expected=False,
+                                                         status_dir=sdir, proc_root=proc)}
+        self.assertTrue(live["1password"].ok)
+        self.assertIn("excluded", live["1password"].detail)
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            self.assertEqual(cli.main(["exclude", "remove", "1password"]), 0)
+        self.assertEqual(chromium.load_excluded(), [])
+
+    def test_discover_apps_skips_chromedriver_and_crashpad(self) -> None:
+        opt = self.home / "opt/helium"
+        opt.mkdir(parents=True)
+        (opt / "icudtl.dat").write_text("")
+        # Create fake >20MB sparse ELF files
+        for name in ("helium", "chromedriver", "helium_crashpad_handler"):
+            p = opt / name
+            with p.open("wb") as f:
+                f.write(b"\x7fELF")
+                f.seek(21 * 1024 * 1024)
+                f.write(b"\0")
+        found = chromium.discover_apps(roots=(self.home / "opt",))
+        self.assertEqual(found, [("helium", opt / "helium")])
+
+    @unittest.skipUnless(shutil.which("cc"), "needs a C compiler")
+    def test_shim_excludes_matching_apps_and_strips_ld_preload(self) -> None:
+        so = self.home / "fontlab-text-shim.so"
+        subprocess.run(["cc", "-O2", "-shared", "-fPIC", "-o", str(so),
+                        str(self.REPO / "chromium/text-shim.c"), "-ldl"], check=True)
+        self.fake_font(paths.P.chromium_fonts_conf, "<fontconfig/>")
+        text = self.home / "text.conf"
+        text.write_text("CONTRAST=0.5\nGAMMA=1.3\nFREETYPE=1\n")
+        d = self.home / "app"
+        d.mkdir()
+        # Use Python (not bash, which interposes getenv() before main()) as the fake Chromium binary.
+        shutil.copy2(sys.executable, d / "chromium")
+        shutil.copy2(sys.executable, d / "helium_crashpad_handler")
+        for n in ("icudtl.dat", "resources.pak"):
+            (d / n).write_text("")
+        sdir = self.home / "status"
+        sdir.mkdir()
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("FONTCONFIG_FILE", "LD_PRELOAD", "XDG_CONFIG_HOME", "FONTLAB_STATUS_DIR")}
+        env.update(HOME=str(self.home), LD_PRELOAD=str(so),
+                   FONTLAB_TEXT_CONF=str(text), FONTLAB_STATUS_DIR=str(sdir))
+        code = ('import os, sys; print("|".join(['
+                'os.environ.get("FONTCONFIG_FILE", "unset"), '
+                'os.environ.get("LD_PRELOAD", "unset"), '
+                '" ".join(sys.argv[1:])]))')
+
+        # Not excluded: gets FONTCONFIG_FILE, keeps LD_PRELOAD (FREETYPE=1), gets browser flags, writes status
+        out_active = subprocess.run([str(d / "chromium"), "-c", code, "arg"], env=env,
+                                    capture_output=True, text=True, check=True).stdout.strip()
+        self.assertIn(str(paths.P.chromium_fonts_conf), out_active)
+        self.assertIn("fontlab-text-shim.so", out_active)
+        self.assertIn("--text-contrast=0.5", out_active)
+        self.assertTrue(list(sdir.glob("status-*.bin")))
+        for f in sdir.glob("status-*.bin"):
+            f.unlink()
+
+        # Excluded by basename: no FONTCONFIG_FILE, LD_PRELOAD stripped for children, no flags, no status file
+        chromium.add_excluded("chromium")
+        out_excl = subprocess.run([str(d / "chromium"), "-c", code, "arg"], env=env,
+                                  capture_output=True, text=True, check=True).stdout.strip()
+        self.assertEqual(out_excl, "unset|unset|arg")
+        self.assertEqual(list(sdir.glob("status-*.bin")), [])
+
+        # Excluded by full path
+        chromium.save_excluded([str(d / "chromium")])
+        out_path = subprocess.run([str(d / "chromium"), "-c", code, "arg"], env=env,
+                                  capture_output=True, text=True, check=True).stdout.strip()
+        self.assertEqual(out_path, "unset|unset|arg")
+        self.assertEqual(list(sdir.glob("status-*.bin")), [])
+
+        # Crashpad helper (helium_crashpad_handler) is always skipped even with empty exclude list
+        chromium.save_excluded([])
+        out_helper = subprocess.run([str(d / "helium_crashpad_handler"), "-c", code, "arg"], env=env,
+                                    capture_output=True, text=True, check=True).stdout.strip()
+        self.assertEqual(out_helper, "unset|unset|arg")
+        self.assertEqual(list(sdir.glob("status-*.bin")), [])
+
+    def test_tui_apps_tab_state_and_toggling(self) -> None:
+        from fontlab import tui
+        fake_scr = mock.MagicMock()
+        scr = tui.Screen.__new__(tui.Screen)
+        scr.scr = fake_scr
+        scr.discovered_apps = [("brave", Path("/opt/brave/brave")), ("1password", Path("/opt/1Password/1password"))]
+        scr.excluded = []
+        scr.apps_loaded = True
+        scr.apps_scanning = False
+        scr._apps_scan_result = None
+        scr.tabs = [[], [], []]
+        scr.tab = 2
+        scr.cursors = [1, 1, 0]
+        scr.tops = [0, 0, 0]
+        scr.message = ""
+        scr.rebuild_apps_tab()
+        self.assertEqual(len(scr.tabs[2]), 3)  # heading + 2 apps
+        self.assertEqual(scr.cursor, 1)
+        self.assertEqual(scr.row.name, "brave")
+        scr.toggle_app(scr.row)
+        self.assertEqual(chromium.load_excluded(), ["brave"])
+        self.assertIn("excluded 'brave'", scr.message)
+        scr.toggle_app(scr.row)
+        self.assertEqual(chromium.load_excluded(), [])
+        # Custom entry not in discovered apps appears under Custom exclusions
+        chromium.add_excluded("custom-app")
+        scr.excluded = chromium.load_excluded()
+        scr.rebuild_apps_tab(select_key="custom-app")
+        self.assertEqual(scr.row.name, "custom-app")
+        self.assertTrue(scr.row.custom)
+        scr.toggle_app(scr.row)
+        self.assertEqual(chromium.load_excluded(), [])
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
-"""The interactive screen. Two tabs: Settings (applied as you change them) and Fonts
-(the font packages to install, update or remove). Tab switches.
+"""The interactive screen. Three tabs: Settings (applied as you change them), Fonts
+(the font packages to install, update or remove), and Apps (Chromium/Electron/CEF apps
+to exclude from the shim). Tab switches.
 
 Changes are saved to state.toml at once. A background worker applies them after a
 short pause (so holding an arrow key does not rebuild fonts for every step), restarts
@@ -16,8 +17,10 @@ import threading
 import time
 import traceback
 from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
 
-from . import desktop, paths, state as statefile
+from . import chromium, desktop, paths, state as statefile
 from .apply import apply
 from .availability import Context, needs, unlocks
 from .packages import PACKAGES, Package
@@ -27,11 +30,19 @@ from .state import State, StateError
 
 LOGO = ("█▀▀ █▀█ █▄ █ ▀█▀ █   ▄▀█ █▄▄",
         "█▀  █▄█ █ ▀█  █  █▄▄ █▀█ █▄█")
-TABS = ("Settings", "Fonts")
+TABS = ("Settings", "Fonts", "Apps")
 DEBOUNCE = 0.35
 LABEL_W = 26
 HELP_LINES = 3          # wrapped help text shown for the selected row
 FOOTER = HELP_LINES + 7  # help, affects/unlocks, lock reason, status, 2 notices, message, keys
+
+
+@dataclass(frozen=True)
+class AppRow:
+    key: str             # executable basename or custom path stored in chromium-exclude
+    name: str            # display label
+    path: Path | None    # discovered binary path, or None for custom entries
+    custom: bool = False
 
 
 class Worker(threading.Thread):
@@ -118,17 +129,25 @@ class Screen:
         self.scr = stdscr
         self.state = statefile.load()
         self.refresh_ctx()
-        settings: list[Setting | Package | str] = []      # str = group heading
+        settings: list[Setting | Package | AppRow | str] = []      # str = group heading
         for s in SETTINGS:
             if s.group not in settings:
                 settings.append(s.group)
             settings.append(s)
-        packages: list[Setting | Package | str] = ["Main fonts", *(p for p in PACKAGES if not p.optional),
-                                                   "Optional", *(p for p in PACKAGES if p.optional)]
-        self.tabs = (settings, packages)
+        packages: list[Setting | Package | AppRow | str] = [
+            "Main fonts", *(p for p in PACKAGES if not p.optional),
+            "Optional", *(p for p in PACKAGES if p.optional),
+        ]
+        self.discovered_apps: list[tuple[str, Path]] = []
+        self.excluded = chromium.load_excluded()
+        self.apps_loaded = False
+        self.apps_scanning = False
+        self._apps_scan_result: list[tuple[str, Path]] | None = None
+        self.tabs: list[list[Setting | Package | AppRow | str]] = [settings, packages, []]
         self.tab = 0
-        self.cursors = [1, 1]                  # row 0 of each tab is a heading
-        self.tops = [0, 0]
+        self.cursors = [1, 1, 0]               # row 0 of each non-empty tab is a heading
+        self.tops = [0, 0, 0]
+        self.rebuild_apps_tab()
         self.message = ""
         self.has_shell_restart = desktop.shell_restart_available()
         self.global_keys = (
@@ -157,7 +176,7 @@ class Screen:
             self.scr.addnstr(y, x, text, w - x - 1, attr)
 
     @property
-    def rows(self) -> list[Setting | Package | str]:
+    def rows(self) -> list[Setting | Package | AppRow | str]:
         return self.tabs[self.tab]
 
     @property
@@ -169,10 +188,55 @@ class Screen:
         self.cursors[self.tab] = i
 
     @property
-    def row(self) -> Setting | Package:
+    def row(self) -> Setting | Package | AppRow | None:
+        if not self.rows or not (0 <= self.cursor < len(self.rows)):
+            return None
         r = self.rows[self.cursor]
-        assert not isinstance(r, str)
-        return r
+        return None if isinstance(r, str) else r
+
+    def rebuild_apps_tab(self, select_key: str | None = None) -> None:
+        prev = self.tabs[2][self.cursors[2]] if (self.tabs[2] and 0 <= self.cursors[2] < len(self.tabs[2])) else None
+        want_key = select_key or (prev.key if isinstance(prev, AppRow) else None)
+        rows: list[Setting | Package | AppRow | str] = []
+        matched: set[str] = set()
+        if self.discovered_apps:
+            rows.append("Detected apps")
+            for name, path in self.discovered_apps:
+                rows.append(AppRow(name, name, path, custom=False))
+                matched.update(chromium.matching_exclude_entries(name, path, self.excluded))
+        custom = [e for e in self.excluded if e not in matched]
+        if custom:
+            rows.append("Custom exclusions")
+            for entry in custom:
+                rows.append(AppRow(entry, entry, None, custom=True))
+        self.tabs[2] = rows
+        selectable = [i for i, r in enumerate(rows) if not isinstance(r, str)]
+        if not selectable:
+            self.cursors[2] = 0
+            self.tops[2] = 0
+            return
+        if want_key:
+            for i in selectable:
+                r = rows[i]
+                if isinstance(r, AppRow) and r.key == want_key:
+                    self.cursors[2] = i
+                    return
+        old_pos = self.cursors[2]
+        self.cursors[2] = min(selectable, key=lambda i: abs(i - old_pos))
+
+    def scan_apps(self, force: bool = False) -> None:
+        if self.apps_scanning or (self.apps_loaded and not force):
+            return
+        self.apps_scanning = True
+
+        def job() -> None:
+            try:
+                found = chromium.discover_apps()
+            except OSError:
+                found = []
+            self._apps_scan_result = found
+
+        threading.Thread(target=job, daemon=True).start()
 
     def lock(self, s: Setting) -> str | None:
         """Why s cannot be changed now, pointing at the Fonts tab when a package would help."""
@@ -212,15 +276,39 @@ class Screen:
         else:
             self.put(y, x, "  not installed", curses.A_DIM)
 
+    def draw_app(self, y: int, app: AppRow, selected: bool) -> None:
+        self.put(y, 2, ("▸ " if selected else "  ") + app.name, (self.ACCENT | curses.A_BOLD) if selected else 0)
+        x = 4 + LABEL_W
+        if chromium.is_excluded(app.name, app.path, self.excluded):
+            self.put(y, x, "✗ excluded", self.WARN)
+            if app.custom:
+                self.put(y, x + 12, "custom", curses.A_DIM)
+        else:
+            self.put(y, x, "✓ active", self.OK)
+
     def draw_help(self, y: int, width: int) -> None:
         """The selected row explained: help text, what it affects or unlocks, and its lock."""
         r = self.row
         warn = None
         if isinstance(r, Setting):
             text, extra, warn = r.help, f"Affects: {r.affects}.", self.lock(r)
-        else:
+        elif isinstance(r, Package):
             text, got = r.summary, unlocks(r)
             extra = f"Unlocks: {', '.join(got)}." if got else "Works by itself, no setting to change."
+        elif isinstance(r, AppRow):
+            if chromium.is_excluded(r.name, r.path, self.excluded):
+                text = "Excluded from the Chromium shim. Restart the app for changes to take effect."
+            else:
+                text = "Active under the Chromium shim. Press Enter or Space to exclude this app."
+            extra = f"Path: {r.path}" if r.path else f"Saved in {paths.P.chromium_exclude}"
+            if not self.ctx.shim:
+                warn = "Chromium shim not installed (./install.sh)"
+        else:
+            text = ("Exclude specific Chromium, Electron, or CEF apps from the LD_PRELOAD shim "
+                    "(saved in chromium-exclude, untouched by presets).")
+            extra = "Press a to add an executable name (e.g. 1password) or full path."
+            if not self.ctx.shim:
+                warn = "Chromium shim not installed (./install.sh)"
         lines = textwrap.wrap(text, width)
         if len(lines) > HELP_LINES:
             lines = lines[:HELP_LINES]
@@ -240,13 +328,23 @@ class Screen:
 
     def keys(self) -> str:
         r = self.row
+        if self.tab == 2:
+            if isinstance(r, AppRow):
+                return "↑↓ move  enter/space toggle  a add custom  x remove  r rescan"
+            return "a add custom  r rescan"
         if isinstance(r, Package):
             return "↑↓ move  enter " + ("update/remove  x remove" if r.installed else "install")
-        if self.lock(r):
+        if isinstance(r, Setting) and self.lock(r):
             return "↑↓ move  r default"
         return "↑↓ move  ←→ change  enter pick  r default"
 
     def draw(self) -> None:
+        if self._apps_scan_result is not None:
+            self.discovered_apps = self._apps_scan_result
+            self._apps_scan_result = None
+            self.apps_loaded = True
+            self.apps_scanning = False
+            self.rebuild_apps_tab()
         self.scr.erase()
         h, w = self.scr.getmaxyx()
         y = 1
@@ -259,23 +357,34 @@ class Screen:
         y += 2
 
         list_h = max(3, h - y - FOOTER)
-        top = self.tops[self.tab]
-        if self.cursor < top:
-            top = self.cursor
-        if self.cursor >= top + list_h:
-            top = self.cursor - list_h + 1
-        if top > 0 and isinstance(self.rows[top - 1], str) and self.cursor - top + 1 < list_h:
-            top -= 1                # keep a group heading visible above its first row
-        self.tops[self.tab] = top
+        if not self.rows and self.tab == 2:
+            msg = ("Scanning for Chromium/Electron apps…" if self.apps_scanning
+                   else "No Chromium/Electron apps detected. Press a to add an executable name or path.")
+            self.put(y, 2, msg, curses.A_DIM)
+        else:
+            top = self.tops[self.tab]
+            if self.cursor < top:
+                top = self.cursor
+            if self.cursor >= top + list_h:
+                top = self.cursor - list_h + 1
+            if top > 0 and isinstance(self.rows[top - 1], str) and self.cursor - top + 1 < list_h:
+                top -= 1                # keep a group heading visible above its first row
+            self.tops[self.tab] = top
 
-        for i, row in enumerate(self.rows[top:top + list_h]):
-            selected = top + i == self.cursor
-            if isinstance(row, str):
-                self.put(y + i, 2, row.upper(), curses.A_DIM | curses.A_BOLD)
-            elif isinstance(row, Setting):
-                self.draw_setting(y + i, row, selected)
-            else:
-                self.draw_package(y + i, row, selected)
+            for i, row in enumerate(self.rows[top:top + list_h]):
+                selected = top + i == self.cursor
+                if isinstance(row, str):
+                    self.put(y + i, 2, row.upper(), curses.A_DIM | curses.A_BOLD)
+                elif isinstance(row, Setting):
+                    self.draw_setting(y + i, row, selected)
+                elif isinstance(row, Package):
+                    self.draw_package(y + i, row, selected)
+                else:
+                    self.draw_app(y + i, row, selected)
+            if self.tab == 2 and self.apps_scanning:
+                scan_y = y + min(len(self.rows) - self.tops[self.tab], list_h - 1) + 1
+                if scan_y < h - FOOTER:
+                    self.put(scan_y, 2, "Scanning for installed Chromium/Electron apps…", curses.A_DIM)
 
         y = h - FOOTER
         self.put(y, 2, "─" * max(0, w - 4), curses.A_DIM)
@@ -443,6 +552,42 @@ class Screen:
 
         self.worker.task(f"removing {p.name}", job)
 
+    # --- apps ---------------------------------------------------------------------
+    def toggle_app(self, app: AppRow) -> None:
+        if app.custom:
+            chromium.remove_excluded(app.key)
+            self.excluded = chromium.load_excluded()
+            self.rebuild_apps_tab()
+            self.message = f"removed '{app.name}' (restart app to apply)"
+            return
+        now_excluded = chromium.toggle_excluded(app.name, app.path)
+        self.excluded = chromium.load_excluded()
+        self.rebuild_apps_tab(select_key=app.key)
+        verb = "excluded" if now_excluded else "re-enabled"
+        self.message = f"{verb} '{app.name}' (restart app to apply)"
+
+    def add_custom_app(self) -> None:
+        entry = self.prompt("exclude app (name or path): ")
+        if not entry:
+            return
+        try:
+            added = chromium.add_excluded(entry)
+        except ValueError as e:
+            self.message = str(e)
+            return
+        self.excluded = chromium.load_excluded()
+        self.rebuild_apps_tab(select_key=entry.strip())
+        self.message = (f"excluded '{entry.strip()}' (restart app to apply)"
+                        if added else f"'{entry.strip()}' is already excluded")
+
+    def remove_app_exclusion(self, app: AppRow) -> None:
+        if app.custom:
+            self.toggle_app(app)
+        elif chromium.is_excluded(app.name, app.path, self.excluded):
+            self.toggle_app(app)
+        else:
+            self.message = f"'{app.name}' is not excluded"
+
     # --- other actions ------------------------------------------------------------
     def save_preset(self) -> None:
         name = self.prompt("save preset as: ")
@@ -526,8 +671,14 @@ class Screen:
     def handle(self, k: int) -> bool:
         """Returns False to quit."""
         r = self.row
-        if k in (9, curses.KEY_BTAB):
-            self.tab = 1 - self.tab
+        if k == 9:
+            self.tab = (self.tab + 1) % len(TABS)
+            if self.tab == 2:
+                self.scan_apps()
+        elif k == curses.KEY_BTAB:
+            self.tab = (self.tab - 1) % len(TABS)
+            if self.tab == 2:
+                self.scan_apps()
         elif k in (curses.KEY_UP, ord("k")):
             self.move(-1)
         elif k in (curses.KEY_DOWN, ord("j")):
@@ -540,18 +691,30 @@ class Screen:
                     self.message = f"{r.label} is locked: {reason}"
                 elif value := self.pick(r.label, self.ctx.choices(r), self.state[r.key]):
                     self.set_value(r, value)
-            elif not r.installed:
-                self.install(r)
-            elif (how := self.pick(r.name, ["Reinstall or update", "Remove"])) == "Remove":
-                self.remove(r)
-            elif how:
-                self.install(r)
+            elif isinstance(r, Package):
+                if not r.installed:
+                    self.install(r)
+                elif (how := self.pick(r.name, ["Reinstall or update", "Remove"])) == "Remove":
+                    self.remove(r)
+                elif how:
+                    self.install(r)
+            elif isinstance(r, AppRow):
+                self.toggle_app(r)
+        elif k == ord(" ") and isinstance(r, AppRow):
+            self.toggle_app(r)
+        elif k == ord("a") and self.tab == 2:
+            self.add_custom_app()
         elif k == ord("r") and isinstance(r, Setting):
             self.set_value(r, r.default)
+        elif k == ord("r") and self.tab == 2:
+            self.scan_apps(force=True)
+            self.message = "rescanning apps…"
         elif k == ord("b"):       # not R: Shift+r can arrive as plain r (reset)
             self.restart_shell()
         elif k == ord("x") and isinstance(r, Package):
             self.remove(r)
+        elif k == ord("x") and isinstance(r, AppRow):
+            self.remove_app_exclusion(r)
         elif k == ord("p"):
             self.toggle_preview()
         elif k == ord("c"):

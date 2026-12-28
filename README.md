@@ -46,16 +46,17 @@ Use `chromium_darkening=strong_small` if 11 to 14px text still feels thin on a 1
 
 ## Use
 
-The TUI has two tabs: **Settings** and **Fonts**. Changes save to `~/.config/fontlab/state.toml` and apply right away.
+The TUI has three tabs: **Settings**, **Fonts**, and **Apps** (exclude specific Chromium/Electron/CEF apps from the shim). Settings save to `~/.config/fontlab/state.toml` and apply right away; app exclusions save to `~/.config/fontlab/chromium-exclude` (untouched by presets).
 
 | Key | Action |
 |---|---|
-| `Tab` | Switch between Settings and Fonts |
+| `Tab` / `Shift+Tab` | Switch between Settings, Fonts, and Apps |
 | `↑` `↓` | Move |
 | `←` `→` | Change value |
-| `Enter` | Pick from a list, or install/update/remove a font |
-| `r` | Reset setting to default |
-| `x` | Remove a font package |
+| `Enter` / `Space` | Pick from a list, install/update/remove a font, or toggle an app exclusion |
+| `a` | Add a custom executable name or path on the Apps tab |
+| `r` | Reset setting to default, or rescan apps on the Apps tab |
+| `x` | Remove a font package or app exclusion |
 | `p` | Open a Chromium preview window that reloads on every change |
 | `c` | Open a second window with a saved preset side by side (`c` again closes it) |
 | `s` / `o` | Save or load a preset |
@@ -69,6 +70,9 @@ CLI examples:
 fontlab status                     # show current settings
 fontlab list                       # show all choices and descriptions
 fontlab set gamma=1.0 contrast=0.0 chromium_darkening=strong_small
+fontlab exclude add 1password      # opt a specific app out of the shim (name or full path)
+fontlab exclude                    # list excluded apps
+fontlab exclude remove 1password
 fontlab fonts                      # list available font packages
 fontlab fonts install inter
 fontlab preset save freetype-match
@@ -129,7 +133,7 @@ From `~/.config/fontlab/state.toml`, `fontlab` manages:
 
 - `~/.local/share/fonts/fontlab/` (installed font families)
 - `~/.config/fontconfig/conf.d/70-fontlab-render.conf` and `71-fontlab-web.conf`
-- `~/.config/fontlab/chromium-text.conf` and `chromium-fonts.conf`
+- `~/.config/fontlab/chromium-text.conf`, `chromium-fonts.conf`, and `chromium-exclude`
 - `~/.config/environment.d/90-fontlab.conf` (and a marked block in `~/.config/uwsm/env` when UWSM is present)
 - GNOME `org.gnome.desktop.interface` font keys, when `gsettings` is available
 - A marked block in Vencord/Vesktop/Equibop `quickCss.css`, only for installed clients

@@ -20,6 +20,7 @@ EPILOG = """examples:
   fontlab fonts                    font packages and whether they are installed
   fontlab fonts install inter
   fontlab set gamma=1.0 contrast=0.0 chromium_darkening=match
+  fontlab exclude add 1password
   fontlab preset save mac-half
   fontlab preview --compare mac-half   live settings and a saved preset side by side
   fontlab doctor                   check this system
@@ -38,9 +39,12 @@ def print_report(report: Report) -> None:
 
 def cmd_status(_args) -> None:
     st, ctx = statefile.load(), Context.detect()
+    excluded = chromium.load_excluded()
     group = None
     for s in SETTINGS:
         if s.group != group:
+            if group == "Chromium" and excluded:
+                print(f"  {'excluded apps':<20} {', '.join(excluded)}")
             group = s.group
             print(f"\n{group}")
         if reason := ctx.blocker(s.key, st[s.key]):
@@ -48,6 +52,8 @@ def cmd_status(_args) -> None:
         else:
             note = "" if st[s.key] == s.default else f"   (default {s.default})"
         print(f"  {s.key:<20} {st[s.key]}{note}")
+    if group == "Chromium" and excluded:
+        print(f"  {'excluded apps':<20} {', '.join(excluded)}")
 
 
 def cmd_list(_args) -> None:
@@ -127,6 +133,43 @@ def cmd_fonts(args) -> None:
     print_report(apply(statefile.load()))
 
 
+def cmd_exclude(args) -> None:
+    action = args.action or "list"
+    if action == "list":
+        entries = chromium.load_excluded()
+        print("\n".join(entries) or "no excluded apps")
+        return
+    if not args.apps:
+        raise StateError(f"exclude {action} needs at least one executable name or path")
+    changed: list[str] = []
+    if action == "add":
+        for app in args.apps:
+            try:
+                if chromium.add_excluded(app):
+                    changed.append(app.strip())
+            except ValueError as e:
+                raise StateError(str(e)) from e
+        if changed:
+            print("excluded: " + ", ".join(changed))
+            print("Restart those apps to take effect.")
+        else:
+            print("already excluded")
+    else:
+        missing: list[str] = []
+        for app in args.apps:
+            if chromium.remove_excluded(app):
+                changed.append(app.strip())
+            else:
+                missing.append(app.strip())
+        if changed:
+            print("removed from exclusions: " + ", ".join(changed))
+            print("Restart those apps to take effect.")
+        if missing and not changed:
+            raise StateError("not excluded: " + ", ".join(missing))
+        elif missing:
+            print("not excluded: " + ", ".join(missing))
+
+
 def cmd_doctor(_args) -> None:
     ok, warn = "✓", "!"
 
@@ -156,16 +199,26 @@ def cmd_doctor(_args) -> None:
                     line(False, f"later environment.d file sets LD_PRELOAD ({', '.join(later)}): may override {paths.P.environment_d_conf.name}")
         if fc := os.environ.get("FONTCONFIG_FILE"):
             line(False, f"FONTCONFIG_FILE is set ({fc}): bypasses fontlab's chromium-fonts.conf grayscale rule")
+        excluded = chromium.load_excluded()
         apps = chromium.discover_apps()
         if apps:
-            results = [(name, binary, *chromium.probe_app(binary)) for name, binary in apps]
-            good = sum(1 for _, _, hooked, _ in results if hooked)
-            line(good == len(results), f"Chromium/Electron/CEF apps ({good}/{len(results)} hookable)")
-            for name, binary, hooked, detail in results:
+            results = []
+            for name, binary in apps:
+                if chromium.is_excluded(name, binary, excluded):
+                    results.append((name, binary, True, "excluded", True))
+                else:
+                    hooked, detail = chromium.probe_app(binary)
+                    results.append((name, binary, hooked, detail, False))
+            active_apps = [r for r in results if not r[4]]
+            n_excl = len(results) - len(active_apps)
+            good = sum(1 for _, _, hooked, _, _ in active_apps if hooked)
+            suffix = f", {n_excl} excluded" if n_excl else ""
+            line(good == len(active_apps), f"Chromium/Electron/CEF apps ({good}/{len(active_apps)} hookable{suffix})")
+            for name, binary, hooked, detail, _ in results:
                 print(f"   {ok if hooked else warn} {name:<14} {binary} ({detail})")
         ft_on = chromium.darkening_curve(st) is not None
         ui_on = UI_WEIGHT[st["browser_ui_darkening"]] is not None
-        live = chromium.running_apps(ft_expected=ft_on, ui_expected=ui_on)
+        live = chromium.running_apps(ft_expected=ft_on, ui_expected=ui_on, excluded=excluded)
         if live:
             good = sum(1 for r in live if r.ok)
             hdr = (f"Running Chromium/Electron/CEF apps ({good}/{len(live)} ok)"
@@ -224,6 +277,10 @@ def parser() -> argparse.ArgumentParser:
     f.add_argument("action", nargs="?", choices=("install", "remove"))
     f.add_argument("package", nargs="?")
     f.set_defaults(func=cmd_fonts)
+    ex = sub.add_parser("exclude", help="list, add or remove apps excluded from the Chromium shim")
+    ex.add_argument("action", nargs="?", choices=("list", "add", "remove"))
+    ex.add_argument("apps", nargs="*", metavar="APP")
+    ex.set_defaults(func=cmd_exclude)
     sub.add_parser("doctor", help="check this system").set_defaults(func=cmd_doctor)
     pv = sub.add_parser("preview", help="open the preview window once")
     pv.add_argument("--compare", metavar="PRESET", help="also open a window with this saved preset")

@@ -61,9 +61,15 @@ def apply(state: State, *, system: bool = False, progress: Progress = lambda _ms
             report.notices.append(
                 "FreeType autofitter stem darkening only applies at slight hinting ("
                 + ", ".join(f"{k}={state[k]}" for k in non_slight) + ")")
-    if chromium.darkening_curve(state) is not None and state["chromium_hinting"] != "slight":
-        report.notices.append(
-            f"chromium_darkening forces slight hinting in Chromium (overrides chromium_hinting={state['chromium_hinting']})")
+    if chromium.darkening_curve(state) is not None:
+        if state["chromium_hinting"] != "slight":
+            report.notices.append(
+                f"chromium_darkening forces slight hinting in Chromium (overrides chromium_hinting={state['chromium_hinting']})")
+        if state["gamma"] != "1.0" or state["contrast"] != "0.0":
+            report.notices.append(
+                f"chromium_darkening stacks with Skia gamma/contrast "
+                f"(gamma={state['gamma']}, contrast={state['contrast']}); "
+                f"set gamma=1.0 contrast=0.0 to match native FreeType")
 
     progress("chromium")
     had_session_env = chromium.session_env_enabled()

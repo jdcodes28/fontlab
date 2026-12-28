@@ -98,6 +98,12 @@ class Paths:
         return self.config_dir / "chromium-fonts.conf"
 
     @property
+    def chromium_exclude(self) -> Path:
+        """Optional list of Chromium/Electron/CEF executable names or full paths
+        excluded from the LD_PRELOAD shim (one per line, # comments ignored)."""
+        return self.config_dir / "chromium-exclude"
+
+    @property
     def environment_d_conf(self) -> Path:
         """Standard systemd user session drop-in (systemd.environment-generator(7)),
         loaded at login on GNOME, KDE, Sway, Hyprland, Niri, Omarchy, etc."""
